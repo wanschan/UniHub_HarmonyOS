@@ -1,0 +1,26 @@
+{
+  "src": [
+    "pages/Launch",
+    "pages/Login",
+    "pages/Index",
+    "pages/Grades",
+    "pages/Calendar",
+    "pages/EmptyRoom",
+    "pages/Materials",
+    "pages/Homework",
+    "pages/Browser",
+    "pages/Plugins",
+    "pages/WebPlugin",
+    "pages/CampusMap",
+    "pages/AiAssistant",
+    "pages/PickupCode",
+    "pages/TaobaoPickupCode",
+    "pages/SmartLock",
+    "pages/VirtualLocation",
+    "pages/DevTest",
+    "pages/ComposePost",
+    "pages/PostDetail",
+    "pages/Library",
+    "pages/PdfViewer"
+  ]
+}

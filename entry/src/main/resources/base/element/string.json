@@ -1,0 +1,32 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "module description"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "description"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "UniHub"
+    },
+    {
+      "name": "perm_bt_reason",
+      "value": "用于扫描并连接蓝牙智能门锁"
+    },
+    {
+      "name": "perm_camera_reason",
+      "value": "用于扫码识别与拍摄图片"
+    },
+    {
+      "name": "perm_location_reason",
+      "value": "用于定位与虚拟定位坐标记录"
+    },
+    {
+      "name": "perm_vibrate_reason",
+      "value": "用于操作反馈震动"
+    }
+  ]
+}

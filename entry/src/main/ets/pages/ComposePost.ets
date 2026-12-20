@@ -1,0 +1,499 @@
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
+import { fileIo } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
+import { pal } from '../common/Theme';
+import { back, toast } from '../common/Ui';
+import { AuthStore } from '../auth/AuthStore';
+import { CirclesApi } from '../data/CirclesApi';
+import { LibraryItem, LibraryStore } from '../data/LibraryStore';
+
+const CIRCLES: string[] = ['学习互助', '二手书市', '美食探店', '电竞开黑'];
+
+function readImageBase64(uri: string): string {
+  const file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+  try {
+    const stat = fileIo.statSync(file.fd);
+    if (stat.size <= 0) {
+      throw new Error('图片为空');
+    }
+    const buf = new ArrayBuffer(stat.size);
+    const n = fileIo.readSync(file.fd, buf);
+    const bytes = new Uint8Array(buf).slice(0, n);
+    const helper = new util.Base64Helper();
+    return helper.encodeToStringSync(bytes);
+  } finally {
+    fileIo.closeSync(file);
+  }
+}
+
+function mimeOf(uri: string): string {
+  const lower = uri.toLowerCase();
+  if (lower.indexOf('.png') >= 0) {
+    return 'image/png';
+  }
+  if (lower.indexOf('.webp') >= 0) {
+    return 'image/webp';
+  }
+  if (lower.indexOf('.gif') >= 0) {
+    return 'image/gif';
+  }
+  return 'image/jpeg';
+}
+
+/** 发布动态页（对应 Android ComposePostActivity） */
+@Entry
+@Component
+struct ComposePost {
+  @StorageProp('isDark') isDark: boolean = false;
+  @State chosen: string = CIRCLES[0];
+  @State content: string = '';
+  @State uris: string[] = [];
+  @State submitting: boolean = false;
+  /** 关联的资料库资料（空串表示不挂） */
+  @State linkId: string = '';
+  @State linkTitle: string = '';
+  @State pickOpen: boolean = false;
+  @State libItems: LibraryItem[] = [];
+
+  private ink(): string {
+    return pal(this.isDark).ink;
+  }
+
+  private ink2(): string {
+    return pal(this.isDark).ink2;
+  }
+
+  private ink3(): string {
+    return pal(this.isDark).ink3;
+  }
+
+  private card(): string {
+    return pal(this.isDark).card;
+  }
+
+  private async pickImages(): Promise<void> {
+    const remain = 9 - this.uris.length;
+    if (remain <= 0) {
+      toast('最多 9 张');
+      return;
+    }
+    try {
+      const opts = new photoAccessHelper.PhotoSelectOptions();
+      opts.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
+      opts.maxSelectNumber = remain;
+      const picker = new photoAccessHelper.PhotoViewPicker();
+      const result = await picker.select(opts);
+      const picked = result.photoUris;
+      if (picked.length === 0) {
+        return;
+      }
+      const next = this.uris.slice();
+      for (let i = 0; i < picked.length && next.length < 9; i++) {
+        next.push(picked[i]);
+      }
+      this.uris = next;
+    } catch (e) {
+      const err = e as Error;
+      toast('选图失败：' + err.message);
+    }
+  }
+
+  private removeImage(idx: number): void {
+    const next = this.uris.slice();
+    next.splice(idx, 1);
+    this.uris = next;
+  }
+
+  private openPicker(): void {
+    this.libItems = LibraryStore.list();
+    this.pickOpen = true;
+  }
+
+  private chooseLib(it: LibraryItem): void {
+    this.linkId = it.id;
+    this.linkTitle = it.title;
+    this.pickOpen = false;
+  }
+
+  private clearLink(): void {
+    this.linkId = '';
+    this.linkTitle = '';
+  }
+
+  private async submit(): Promise<void> {
+    if (this.submitting) {
+      return;
+    }
+    const text = this.content.trim();
+    if (text.length === 0) {
+      toast('写点什么再发布');
+      return;
+    }
+    if (!AuthStore.isLoggedIn()) {
+      toast('请先登录');
+      return;
+    }
+    this.submitting = true;
+    try {
+      const urls: string[] = [];
+      for (let i = 0; i < this.uris.length; i++) {
+        const uri = this.uris[i];
+        const base64 = readImageBase64(uri);
+        const url = await CirclesApi.uploadImage(base64, mimeOf(uri), 'pic');
+        urls.push(url);
+      }
+      const email = AuthStore.email();
+      const ownerId = email.length > 0 ? email : 'anonymous';
+      let name = AuthStore.displayName();
+      if (name.length === 0) {
+        const at = email.indexOf('@');
+        name = at > 0 ? email.substring(0, at) : email;
+      }
+      await CirclesApi.publish(this.chosen, LibraryStore.attachLink(text, this.linkId, this.linkTitle),
+        name, ownerId, urls);
+      toast('已发布到「' + this.chosen + '」');
+      back();
+    } catch (e) {
+      const err = e as Error;
+      toast('发布失败：' + (err.message.length > 0 ? err.message : '未知错误'));
+    }
+    this.submitting = false;
+  }
+
+  build() {
+    Stack() {
+    Column() {
+      // 顶部
+      Row() {
+        Text('✕')
+          .fontSize(16)
+          .fontColor(this.ink())
+          .textAlign(TextAlign.Center)
+          .width(38)
+          .height(38)
+          .borderRadius(999)
+          .border({ width: 1.5, color: pal(this.isDark).line })
+          .onClick(() => {
+            back();
+          })
+        Text('发布动态')
+          .fontSize(19)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.ink())
+          .margin({ left: 14 })
+          .layoutWeight(1)
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+      .padding({ left: 18, right: 18, top: 10, bottom: 10 })
+
+      Scroll() {
+        Column() {
+          Text('选择圈子')
+            .fontSize(10.5)
+            .letterSpacing(1)
+            .fontColor(this.ink3())
+            .width('100%')
+            .margin({ bottom: 9 })
+
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach(CIRCLES, (c: string) => {
+              Text(c)
+                .fontSize(12.5)
+                .fontColor(this.chosen === c ? pal(this.isDark).onInk : this.ink2())
+                .padding({ left: 13, right: 13, top: 7, bottom: 7 })
+                .backgroundColor(this.chosen === c ? this.ink() : pal(this.isDark).segTrack)
+                .borderRadius(999)
+                .margin({ right: 8, bottom: 8 })
+                .onClick(() => {
+                  this.chosen = c;
+                })
+            }, (c: string) => c)
+          }
+          .width('100%')
+
+          Text('正文')
+            .fontSize(10.5)
+            .letterSpacing(1)
+            .fontColor(this.ink3())
+            .width('100%')
+            .margin({ top: 14, bottom: 9 })
+
+          TextArea({ text: this.content, placeholder: '分享你在校园里的新鲜事…' })
+            .fontSize(15)
+            .fontColor(this.ink())
+            .placeholderColor(this.ink3())
+            .backgroundColor(pal(this.isDark).segTrack)
+            .borderRadius(14)
+            .height(150)
+            .width('100%')
+            .padding(14)
+            .onChange((v: string) => {
+              this.content = v;
+            })
+
+          Text('关联资料（选填）')
+            .fontSize(10.5)
+            .letterSpacing(1)
+            .fontColor(this.ink3())
+            .width('100%')
+            .margin({ top: 22, bottom: 9 })
+
+          if (this.linkId.length > 0) {
+            Row() {
+              Text('资料')
+                .fontSize(10)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(pal(this.isDark).onInk)
+                .textAlign(TextAlign.Center)
+                .width(38)
+                .height(38)
+                .borderRadius(10)
+                .backgroundColor(this.ink())
+
+              Column() {
+                Text('《' + this.linkTitle + '》')
+                  .fontSize(14)
+                  .fontColor(this.ink())
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .width('100%')
+                Text('发布后点这条动态里的资料卡片，可直接跳去资料库查看')
+                  .fontSize(10.5)
+                  .fontColor(this.ink3())
+                  .margin({ top: 3 })
+                  .width('100%')
+              }
+              .alignItems(HorizontalAlign.Start)
+              .margin({ left: 10 })
+              .layoutWeight(1)
+
+              Text('更换')
+                .fontSize(12)
+                .fontColor(this.ink2())
+                .padding({ left: 8, right: 8, top: 6, bottom: 6 })
+                .onClick(() => {
+                  this.openPicker();
+                })
+              Text('清除')
+                .fontSize(12)
+                .fontColor(this.ink2())
+                .padding({ left: 8, right: 4, top: 6, bottom: 6 })
+                .onClick(() => {
+                  this.clearLink();
+                })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+            .padding(12)
+            .backgroundColor(pal(this.isDark).segTrack)
+            .borderRadius(12)
+          } else {
+            Row() {
+              Text('可从资料库挑一份资料挂在这条动态上')
+                .fontSize(12)
+                .fontColor(this.ink3())
+                .layoutWeight(1)
+              Text('选资料')
+                .fontSize(13)
+                .fontColor(this.ink())
+                .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+                .borderRadius(999)
+                .border({ width: 1.4, color: this.ink() })
+                .margin({ left: 10 })
+                .onClick(() => {
+                  this.openPicker();
+                })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+            .padding(12)
+            .backgroundColor(pal(this.isDark).segTrack)
+            .borderRadius(12)
+          }
+
+          Text('图片（最多 9 张）')
+            .fontSize(10.5)
+            .letterSpacing(1)
+            .fontColor(this.ink3())
+            .width('100%')
+            .margin({ top: 22, bottom: 9 })
+
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach(this.uris, (uri: string, idx: number) => {
+              Stack({ alignContent: Alignment.TopEnd }) {
+                Image(uri)
+                  .width(100)
+                  .height(100)
+                  .objectFit(ImageFit.Cover)
+                  .borderRadius(12)
+                  .backgroundColor(pal(this.isDark).segTrack)
+                Text('✕')
+                  .fontSize(11)
+                  .fontColor('#FFFFFF')
+                  .textAlign(TextAlign.Center)
+                  .width(22)
+                  .height(22)
+                  .borderRadius(11)
+                  .backgroundColor('#A0000000')
+                  .margin({ top: 4, right: 4 })
+                  .onClick(() => {
+                    this.removeImage(idx);
+                  })
+              }
+              .width(100)
+              .height(100)
+              .margin({ right: 8, bottom: 8 })
+            }, (uri: string, idx: number) => idx + '-' + uri)
+
+            if (this.uris.length < 9) {
+              Stack() {
+                Text('＋')
+                  .fontSize(28)
+                  .fontColor(this.ink3())
+              }
+              .width(100)
+              .height(100)
+              .borderRadius(12)
+              .backgroundColor(pal(this.isDark).segTrack)
+              .margin({ right: 8, bottom: 8 })
+              .onClick(() => {
+                this.pickImages();
+              })
+            }
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .padding({ left: 20, right: 20, top: 8, bottom: 16 })
+        .alignItems(HorizontalAlign.Start)
+      }
+      .layoutWeight(1)
+      .scrollBar(BarState.Off)
+
+      // 底部发布栏
+      Row() {
+        Text(this.submitting ? '发布中…' : '发布')
+          .fontSize(15)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(pal(this.isDark).onInk)
+          .textAlign(TextAlign.Center)
+          .height(46)
+          .width('100%')
+          .backgroundColor(this.submitting ? pal(this.isDark).ink3 : this.ink())
+          .borderRadius(999)
+          .onClick(() => {
+            if (!this.submitting) {
+              this.submit();
+            }
+          })
+      }
+      .width('100%')
+      .padding({ left: 20, right: 20, top: 10, bottom: 12 })
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(pal(this.isDark).bg)
+
+      // 从资料库选资料弹层
+      if (this.pickOpen) {
+        Column() {
+          Column() {
+            Row() {
+              Text('从资料库选资料')
+                .fontSize(17)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.ink())
+                .layoutWeight(1)
+              Text('关闭')
+                .fontSize(13)
+                .fontColor(this.ink2())
+                .padding({ left: 10, right: 4, top: 6, bottom: 6 })
+                .onClick(() => {
+                  this.pickOpen = false;
+                })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            Text('选中后，发布动态会附上这份资料的入口，读者点击卡片即可查看资料详情')
+              .fontSize(12)
+              .fontColor(this.ink3())
+              .lineHeight(19)
+              .width('100%')
+              .margin({ top: 6, bottom: 8 })
+
+            Scroll() {
+              Column() {
+                ForEach(this.libItems, (it: LibraryItem) => {
+                  Row() {
+                    Text(LibraryStore.extOf(it.fileName))
+                      .fontSize(10)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor(this.ink())
+                      .textAlign(TextAlign.Center)
+                      .width(36)
+                      .height(36)
+                      .borderRadius(10)
+                      .backgroundColor(pal(this.isDark).segTrack)
+
+                    Column() {
+                      Text(it.title)
+                        .fontSize(14)
+                        .fontColor(this.ink())
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .width('100%')
+                      Text(it.category + ' · ' + it.uploader + (it.sample ? ' · 示例' : ''))
+                        .fontSize(10.5)
+                        .fontColor(this.ink3())
+                        .margin({ top: 3 })
+                        .width('100%')
+                    }
+                    .alignItems(HorizontalAlign.Start)
+                    .margin({ left: 10 })
+                    .layoutWeight(1)
+
+                    if (this.linkId === it.id) {
+                      Text('已选')
+                        .fontSize(11)
+                        .fontColor(pal(this.isDark).onInk)
+                        .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                        .borderRadius(999)
+                        .backgroundColor(this.ink())
+                    }
+                  }
+                  .width('100%')
+                  .alignItems(VerticalAlign.Center)
+                  .padding({ top: 10, bottom: 10 })
+                  .onClick(() => {
+                    this.chooseLib(it);
+                  })
+                }, (it: LibraryItem) => 'compose-pick-' + it.id)
+              }
+              .width('100%')
+            }
+            .width('100%')
+            .constraintSize({ maxHeight: 520 })
+            .scrollBar(BarState.Off)
+          }
+          .width('100%')
+          .padding({ left: 20, right: 20, top: 16, bottom: 24 })
+          .backgroundColor(pal(this.isDark).bg)
+          .borderRadius({ topLeft: 24, topRight: 24 })
+          .onClick(() => {
+          })
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.End)
+        .backgroundColor('#66000000')
+        .onClick(() => {
+          this.pickOpen = false;
+        })
+      }
+    }
+    .width('100%')
+    .height('100%')
+  }
+}

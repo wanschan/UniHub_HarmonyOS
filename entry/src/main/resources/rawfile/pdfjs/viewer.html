@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+<title>PDF Viewer</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: #E6E8EC;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #scroller {
+    position: relative;
+    height: 100%;
+    overflow: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  #pages {
+    width: fit-content;
+    margin: 0 auto;
+    padding: 10px 0 24px;
+  }
+  .page {
+    position: relative;
+    margin: 0 auto 10px;
+    background: #FFFFFF;
+    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.18);
+    overflow: hidden;
+  }
+  .page canvas { display: block; }
+  .page.failed::after {
+    content: '渲染失败，点按重试';
+    position: absolute; left: 0; top: 0; right: 0; bottom: 0;
+    display: flex; align-items: center; justify-content: center;
+    color: #8A8F97; font-size: 13px;
+  }
+  #status {
+    position: fixed; left: 0; top: 0; right: 0; bottom: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(255, 255, 255, 0.88);
+    color: #40444A; font: 14px -apple-system, "Noto Sans SC", sans-serif;
+    text-align: center; padding: 24px; white-space: pre-wrap;
+  }
+  @media (prefers-color-scheme: dark) {
+    html, body { background: #15171B; }
+    .page { background: #23262C; box-shadow: 0 1px 6px rgba(0, 0, 0, 0.5); }
+    #status { background: rgba(18, 20, 24, 0.92); color: #C9CCD2; }
+  }
+</style>
+</head>
+<body>
+<div id="scroller"><div id="pages"></div></div>
+<div id="status"><span id="status-text">正在加载…</span></div>
+<script src="pdf.min.js"></script>
+<script>
+(function () {
+  'use strict';
+  var bridge = window.uniPdfBridge || null;
+  var scroller = document.getElementById('scroller');
+  var pagesEl = document.getElementById('pages');
+  var statusEl = document.getElementById('status');
+  var statusText = document.getElementById('status-text');
+
+  var pdfDoc = null;
+  var pageDims = [];
+  var pageWraps = [];
+  var baseWidth = 0;
+  var zoom = 1;
+  var generation = 0;
+  var observer = null;
+  var currentPage = 1;
+  var scrollScheduled = false;
+  var CHUNK = 256 * 1024;
+  var MAX_LIVE = 6;
+
+  function setStatus(msg) {
+    statusText.textContent = msg;
+    statusEl.style.display = 'flex';
+  }
+
+  function showError(msg) {
+    setStatus(msg);
+  }
+
+  function fail(msg) {
+    showError(msg);
+    if (bridge) { bridge.reportError(msg); }
+  }
+
+  function base64ToBytes(b64) {
+    var bin = atob(b64);
+    var len = bin.length;
+    var out = new Uint8Array(len);
+    for (var i = 0; i < len; i++) { out[i] = bin.charCodeAt(i); }
+    return out;
+  }
+
+  function loadAllBytes() {
+    var size = bridge.getSize();
+    if (!size || size <= 0) { throw new Error('文件为空或无法读取'); }
+    var chunks = [];
+    var total = 0;
+    var guard = 0;
+    while (total < size) {
+      guard++;
+      if (guard > 8192) { throw new Error('文件过大'); }
+      var want = Math.min(CHUNK, size - total);
+      var b64 = bridge.readChunk(total, want);
+      if (!b64 || b64.length === 0) { throw new Error('读取文件中途中断'); }
+      var part = base64ToBytes(b64);
+      if (part.length === 0) { throw new Error('读取文件中途中断'); }
+      chunks.push(part);
+      total += part.length;
+    }
+    var out = new Uint8Array(total);
+    var pos = 0;
+    for (var i = 0; i < chunks.length; i++) {
+      out.set(chunks[i], pos);
+      pos += chunks[i].length;
+    }
+    return out;
+  }
+
+  function prepareDims(doc) {
+    pageDims = [];
+    var chain = Promise.resolve();
+    for (var i = 1; i <= doc.numPages; i++) {
+      chain = chain.then(function (n) {
+        return doc.getPage(n).then(function (page) {
+          var vp = page.getViewport({ scale: 1 });
+          pageDims.push({ w: vp.width, h: vp.height });
+        });
+      }.bind(null, i));
+    }
+    return chain;
+  }
+
+  function findCurrentPage() {
+    var probe = scroller.scrollTop + Math.min(scroller.clientHeight * 0.35, 280);
+    var idx = 0;
+    for (var i = 0; i < pageWraps.length; i++) {
+      if (pageWraps[i].el.offsetTop <= probe) { idx = i; } else { break; }
+    }
+    return idx + 1;
+  }
+
+  function restorePage(n) {
+    var item = pageWraps[n - 1];
+    if (item) { scroller.scrollTop = Math.max(0, item.el.offsetTop - 6); }
+  }
+
+  function releasePage(i) {
+    var item = pageWraps[i];
+    if (!item) { return; }
+    if (item.canvas) {
+      try { item.canvas.width = 0; item.canvas.height = 0; } catch (e) {}
+      item.canvas = null;
+    }
+    if (item.el.firstChild) { item.el.innerHTML = ''; }
+    item.el.classList.remove('failed');
+    item.el.onclick = null;
+    item.rendered = false;
+    item.rendering = false;
+  }
+
+  function trim() {
+    var live = [];
+    for (var i = 0; i < pageWraps.length; i++) {
+      if (pageWraps[i].rendered) { live.push(i); }
+    }
+    while (live.length > MAX_LIVE) {
+      var farIdx = live[0];
+      var farDist = Math.abs(farIdx - (currentPage - 1));
+      for (var k = 1; k < live.length; k++) {
+        var d = Math.abs(live[k] - (currentPage - 1));
+        if (d > farDist) { farDist = d; farIdx = live[k]; }
+      }
+      releasePage(farIdx);
+      live.splice(live.indexOf(farIdx), 1);
+    }
+  }
+
+  function renderPage(i) {
+    var item = pageWraps[i];
+    if (!item || item.rendered || item.rendering || !pdfDoc) { return; }
+    var gen = generation;
+    item.rendering = true;
+    pdfDoc.getPage(i + 1).then(function (page) {
+      if (gen !== generation) { return null; }
+      var dpr = Math.min(window.devicePixelRatio || 1, 2);
+      var vp = page.getViewport({ scale: item.scale * dpr });
+      var canvas = document.createElement('canvas');
+      canvas.width = Math.floor(vp.width);
+      canvas.height = Math.floor(vp.height);
+      canvas.style.width = item.w + 'px';
+      canvas.style.height = item.h + 'px';
+      var ctx = canvas.getContext('2d');
+      return page.render({ canvasContext: ctx, viewport: vp }).promise.then(function () {
+        if (gen !== generation) { return; }
+        item.el.innerHTML = '';
+        item.el.classList.remove('failed');
+        item.el.appendChild(canvas);
+        item.canvas = canvas;
+        item.rendered = true;
+      });
+    }).catch(function () {
+      if (gen !== generation) { return; }
+      item.el.classList.add('failed');
+      item.el.onclick = function () {
+        item.rendering = false;
+        renderPage(i);
+      };
+    }).then(function () {
+      item.rendering = false;
+      if (gen === generation) { trim(); }
+    });
+  }
+
+  function observePages() {
+    if (typeof IntersectionObserver === 'undefined') {
+      for (var i = 0; i < pageWraps.length; i++) { renderPage(i); }
+      return;
+    }
+    observer = new IntersectionObserver(function (entries) {
+      for (var i = 0; i < entries.length; i++) {
+        var ent = entries[i];
+        var idx = Number(ent.target.getAttribute('data-idx'));
+        if (isNaN(idx)) { continue; }
+        if (ent.isIntersecting) {
+          renderPage(idx);
+        } else {
+          releasePage(idx);
+        }
+      }
+    }, { root: scroller, rootMargin: '150% 0px 150% 0px', threshold: [0, 0.01] });
+    for (var j = 0; j < pageWraps.length; j++) {
+      observer.observe(pageWraps[j].el);
+    }
+  }
+
+  function layout() {
+    generation++;
+    if (observer) { observer.disconnect(); observer = null; }
+    baseWidth = Math.max(200, scroller.clientWidth || window.innerWidth);
+    pagesEl.innerHTML = '';
+    pageWraps = [];
+    var targetW = Math.floor(baseWidth * zoom);
+    for (var i = 0; i < pageDims.length; i++) {
+      var d = pageDims[i];
+      var s = targetW / d.w;
+      var h = Math.max(1, Math.floor(d.h * s));
+      var el = document.createElement('div');
+      el.className = 'page';
+      el.style.width = targetW + 'px';
+      el.style.height = h + 'px';
+      el.setAttribute('data-idx', String(i));
+      pagesEl.appendChild(el);
+      pageWraps.push({ el: el, canvas: null, rendered: false, rendering: false, w: targetW, h: h, scale: s });
+    }
+    observePages();
+  }
+
+  scroller.addEventListener('scroll', function () {
+    if (scrollScheduled || !pdfDoc) { return; }
+    scrollScheduled = true;
+    requestAnimationFrame(function () {
+      scrollScheduled = false;
+      var idx = findCurrentPage();
+      if (idx !== currentPage) {
+        currentPage = idx;
+        if (bridge) { bridge.reportPage(idx); }
+      }
+    });
+  }, { passive: true });
+
+  window.addEventListener('resize', function () {
+    if (!pdfDoc) { return; }
+    var w = scroller.clientWidth || window.innerWidth;
+    if (Math.abs(w - baseWidth) > 2) {
+      var keep = currentPage;
+      layout();
+      restorePage(keep);
+    }
+  });
+
+  window.__pdfGoTo = function (n) {
+    n = Number(n);
+    if (!pdfDoc || isNaN(n)) { return; }
+    n = Math.max(1, Math.min(pageDims.length, Math.round(n)));
+    var item = pageWraps[n - 1];
+    if (!item) { return; }
+    scroller.scrollTop = Math.max(0, item.el.offsetTop - 6);
+    currentPage = n;
+    if (bridge) { bridge.reportPage(n); }
+  };
+
+  window.__pdfSetZoom = function (z) {
+    z = Number(z);
+    if (!pdfDoc || isNaN(z)) { return; }
+    z = Math.max(0.5, Math.min(4, z));
+    if (Math.abs(z - zoom) < 0.001) { return; }
+    zoom = z;
+    var keep = currentPage;
+    layout();
+    restorePage(keep);
+    if (bridge) { bridge.reportPage(keep); }
+  };
+
+  function boot() {
+    if (!bridge) { fail('缺少本地文件桥接'); return; }
+    if (!window.pdfjsLib) { fail('PDF 引擎加载失败'); return; }
+    setStatus('正在读取文件…');
+    var bytes;
+    try {
+      bytes = loadAllBytes();
+    } catch (e) {
+      fail(e && e.message ? e.message : String(e));
+      return;
+    }
+    window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'pdf.worker.min.js';
+    setStatus('正在解析 PDF…');
+    window.pdfjsLib.getDocument({ data: bytes }).promise.then(function (doc) {
+      pdfDoc = doc;
+      if (bridge) { bridge.reportTotal(doc.numPages); }
+      setStatus('正在准备页面（' + doc.numPages + ' 页）…');
+      return prepareDims(doc);
+    }).then(function () {
+      layout();
+      currentPage = 1;
+      scroller.scrollTop = 0;
+      statusEl.style.display = 'none';
+      if (bridge) {
+        bridge.reportReady();
+        bridge.reportPage(1);
+      }
+    }).catch(function (e) {
+      var msg = 'PDF 解析失败';
+      if (e && e.name === 'PasswordException') {
+        msg = 'PDF 已加密，需要密码';
+      } else if (e && e.message) {
+        msg = e.message;
+      }
+      fail(msg);
+    });
+  }
+
+  boot();
+})();
+</script>
+</body>
+</html>
