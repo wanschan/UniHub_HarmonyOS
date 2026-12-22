@@ -5,6 +5,8 @@ import { jStr } from '../common/JsonUtil';
 import { AuthStore } from '../auth/AuthStore';
 import { CirclesApi, RemotePost } from '../data/CirclesApi';
 import { LibraryStore } from '../data/LibraryStore';
+import { PlaceStore } from '../data/PlaceStore';
+import { AvatarView } from '../views/AvatarView';
 
 function circleBg(name: string): string {
   if (name === '二手书市') {
@@ -49,7 +51,7 @@ function fullTime(iso: string): string {
 
 function copyWithLike(p: RemotePost, liked: boolean, likeCount: number): RemotePost {
   return new RemotePost(p.id, p.circle, p.authorName, p.ownerId, p.content, p.images,
-    likeCount, p.commentCount, p.createdAt, liked);
+    likeCount, p.commentCount, p.createdAt, liked, p.authorAvatar);
 }
 
 /** 动态详情页（对应 Android PostDetailActivity） */
@@ -98,7 +100,11 @@ struct PostDetail {
   }
 
   private bodyOf(p: RemotePost): string {
-    return LibraryStore.splitLink(p.content).body;
+    return PlaceStore.splitPlace(LibraryStore.splitLink(p.content).body).body;
+  }
+
+  private placeOf(p: RemotePost): string {
+    return PlaceStore.splitPlace(LibraryStore.splitLink(p.content).body).place;
   }
 
   private linkedId(p: RemotePost): string {
@@ -107,6 +113,15 @@ struct PostDetail {
 
   private linkedTitle(p: RemotePost): string {
     return LibraryStore.splitLink(p.content).itemTitle;
+  }
+
+  /** 点头像 / 昵称进入发帖人主页 */
+  private openAuthor(p: RemotePost): void {
+    goWith('pages/UserProfile', {
+      'ownerId': p.ownerId,
+      'authorName': p.authorName,
+      'avatarUrl': p.authorAvatar
+    });
   }
 
   private openLibrary(id: string): void {
@@ -228,18 +243,15 @@ struct PostDetail {
           Scroll() {
             Column() {
               Column() {
-                // 作者
+                // 作者：点头像 / 昵称进入发帖人主页
                 Row() {
-                  Stack() {
-                    Text(this.post.authorName.length > 0 ? this.post.authorName.substring(0, 1) : '?')
-                      .fontSize(15)
-                      .fontWeight(FontWeight.Bold)
-                      .fontColor(circleFg(this.post.circle))
-                  }
-                  .width(42)
-                  .height(42)
-                  .borderRadius(21)
-                  .backgroundColor(circleBg(this.post.circle))
+                  AvatarView({
+                    ownerId: this.post.ownerId,
+                    name: this.post.authorName,
+                    url: this.post.authorAvatar,
+                    avatarSize: 42,
+                    textSize: 15
+                  })
 
                   Column() {
                     Text(this.post.authorName.length > 0 ? this.post.authorName : '同学')
@@ -254,9 +266,17 @@ struct PostDetail {
                   .alignItems(HorizontalAlign.Start)
                   .margin({ left: 12 })
                   .layoutWeight(1)
+
+                  Text('主页 ›')
+                    .fontSize(11)
+                    .fontColor(this.ink3())
+                    .padding({ left: 6, right: 0, top: 4, bottom: 4 })
                 }
                 .width('100%')
                 .alignItems(VerticalAlign.Center)
+                .onClick(() => {
+                  this.openAuthor(this.post as RemotePost);
+                })
 
                 // 圈子标签
                 Text(this.post.circle)
@@ -274,6 +294,24 @@ struct PostDetail {
                   .lineHeight(26)
                   .width('100%')
                   .margin({ top: 12 })
+
+                // 地点标签
+                if (this.placeOf(this.post).length > 0) {
+                  Row() {
+                    Image($r('app.media.ic_tool_map'))
+                      .width(13)
+                      .height(13)
+                    Text(this.placeOf(this.post))
+                      .fontFamily('monospace')
+                      .fontSize(11.5)
+                      .fontColor(TINT_FG[3])
+                      .margin({ left: 5 })
+                  }
+                  .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+                  .backgroundColor(TINT_BG[3])
+                  .borderRadius(999)
+                  .margin({ top: 12 })
+                }
 
                 // 关联的资料库资料
                 if (this.linkedId(this.post).length > 0) {

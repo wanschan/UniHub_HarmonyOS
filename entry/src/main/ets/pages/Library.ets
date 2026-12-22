@@ -43,7 +43,7 @@ struct Library {
         if (item !== null) {
           this.openDetail(item);
         } else {
-          toast('资料库里没有这份资料');
+          this.openById(id);
         }
       }
     } catch (e) {
@@ -55,7 +55,34 @@ struct Library {
   }
 
   private reload(): void {
+    // 先渲染本地缓存（上次同步的结果 + 示例），再拉一次服务端并重绘
     this.items = LibraryStore.list();
+    this.refreshRemote();
+  }
+
+  /** 同步服务端资料列表；失败静默，保留本地缓存 */
+  private async refreshRemote(): Promise<void> {
+    try {
+      const fresh = await LibraryStore.refresh();
+      this.items = fresh;
+    } catch (e) {
+    }
+  }
+
+  /** 别的设备上传的资料本地缓存里没有：拉一次服务端再打开 */
+  private async openById(id: string): Promise<void> {
+    try {
+      const fresh = await LibraryStore.refresh();
+      this.items = fresh;
+    } catch (e) {
+      this.items = LibraryStore.list();
+    }
+    const found = LibraryStore.find(id);
+    if (found !== null) {
+      this.openDetail(found);
+    } else {
+      toast('资料库里没有这份资料');
+    }
   }
 
   private ink(): string {
@@ -159,7 +186,7 @@ struct Library {
     }
   }
 
-  private submitUpload(): void {
+  private async submitUpload(): Promise<void> {
     if (this.busy) {
       return;
     }
@@ -180,7 +207,7 @@ struct Library {
         uploader = '同学';
       }
       const ownerId = email.length > 0 ? email : 'local';
-      LibraryStore.addUpload(this.upCategory, title, this.upDesc.trim(), this.upUri,
+      await LibraryStore.addUpload(this.upCategory, title, this.upDesc.trim(), this.upUri,
         this.upName.length > 0 ? this.upName : title, uploader, ownerId);
       this.reload();
       if (this.category !== '全部' && this.category !== this.upCategory) {
@@ -200,17 +227,22 @@ struct Library {
     if (item === null) {
       return;
     }
-    const ok = await confirmDialog('删除资料', '删除「' + item.title + '」会同时删除本机保存的文件。');
+    const ok = await confirmDialog('删除资料', '删除「' + item.title + '」会同时删除服务端文件和本机保存的文件。');
     if (!ok) {
       return;
     }
-    const done = LibraryStore.remove(item.id, AuthStore.email());
-    if (done) {
-      this.closeSheet();
-      this.reload();
-      toast('已删除');
-    } else {
-      toast('只能删除自己上传的资料');
+    try {
+      const done = await LibraryStore.remove(item.id, AuthStore.email());
+      if (done) {
+        this.closeSheet();
+        this.reload();
+        toast('已删除');
+      } else {
+        toast('只能删除自己上传的资料');
+      }
+    } catch (e) {
+      const err = e as Error;
+      toast('删除失败：' + (err.message.length > 0 ? err.message : '网络错误'));
     }
   }
 
@@ -221,20 +253,49 @@ struct Library {
     return item.ownerId.length > 0 && item.ownerId === AuthStore.email();
   }
 
-  private openFile(item: LibraryItem): void {
-    if (item.sample || item.filePath.length === 0) {
+  private async openFile(item: LibraryItem): Promise<void> {
+    if (item.sample) {
       toast('示例资料 · 上传真实文件后可打开');
       return;
     }
-    if (LibraryStore.extOf(item.fileName) === 'PDF') {
-      // PDF 走应用内置查看器（PDFKit PdfView）
-      goWith('pages/PdfViewer', {
-        'path': item.filePath,
-        'title': item.title,
-        'fileName': item.fileName
-      });
+    const isPdf = LibraryStore.extOf(item.fileName) === 'PDF';
+    const local = LibraryStore.localFile(item);
+    if (LibraryStore.hasLocal(item)) {
+      if (isPdf) {
+        this.launchPdf(item, local);
+      } else {
+        this.launchFile(item, local);
+      }
       return;
     }
+    if (item.fileUrl.length === 0) {
+      toast('这份资料只保存在上传者的本机，未上传到服务端');
+      return;
+    }
+    if (isPdf) {
+      this.launchPdf(item, '');
+      return;
+    }
+    toast('正在下载…');
+    try {
+      const file = await LibraryStore.download(item);
+      this.launchFile(item, file);
+    } catch (e) {
+      const err = e as Error;
+      toast('下载失败：' + (err.message.length > 0 ? err.message : '网络错误'));
+    }
+  }
+
+  private launchPdf(item: LibraryItem, local: string): void {
+    goWith('pages/PdfViewer', {
+      'path': local,
+      'url': item.fileUrl,
+      'title': item.title,
+      'fileName': item.fileName
+    });
+  }
+
+  private launchFile(item: LibraryItem, path: string): void {
     const ctx = AppCtx.get();
     if (ctx === null) {
       toast('无法打开文件');
@@ -243,7 +304,7 @@ struct Library {
     try {
       const want: Want = {
         action: 'ohos.want.action.viewData',
-        uri: fileUri.getUriFromPath(item.filePath),
+        uri: fileUri.getUriFromPath(path),
         type: LibraryStore.mimeOf(item.fileName),
         flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION
       };

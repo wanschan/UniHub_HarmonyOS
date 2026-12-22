@@ -2,6 +2,7 @@ import { router } from '@kit.ArkUI';
 import { AuthStore } from '../auth/AuthStore';
 import { AuthConfig } from '../auth/AuthConfig';
 import { BrevoMailer, SendResult } from '../auth/BrevoMailer';
+import { ProfileApi } from '../data/ProfileApi';
 import { pal } from '../common/Theme';
 import { toast } from '../common/Ui';
 
@@ -42,6 +43,7 @@ struct Login {
   @State error: string = '';
   @State countdown: number = 0;
   private tickTimer: number = -1;
+  private entered: boolean = false;
 
   aboutToDisappear(): void {
     this.stopCountdown();
@@ -130,6 +132,55 @@ struct Login {
     });
   }
 
+  private enterMain(): void {
+    if (this.entered) {
+      return;
+    }
+    this.entered = true;
+    this.goMain();
+  }
+
+  /**
+   * 登录成功：写本地登录态 → 同步一次服务端资料到本地缓存 → 进主界面。
+   * 同一邮箱换设备 / 重装后登录，昵称与头像从 profiles 表拉回来。
+   * 网络异常时最多等 2.5s，避免登录页卡在转圈。
+   */
+  private finishLogin(email: string, name: string | undefined, method: string): void {
+    AuthStore.signIn(email, name, method);
+    setTimeout(() => {
+      this.enterMain();
+    }, 2500);
+    Login.syncProfileOnLogin(email).then(() => {
+      this.enterMain();
+    }).catch(() => {
+      this.enterMain();
+    });
+  }
+
+  private static async syncProfileOnLogin(email: string): Promise<void> {
+    const id = email.trim().toLowerCase();
+    if (id.length === 0) {
+      return;
+    }
+    try {
+      const server = await ProfileApi.get(id);
+      if (server !== null) {
+        // 服务端已有资料：以服务端为准，同步昵称与头像到本地
+        if (server.displayName.trim().length > 0) {
+          AuthStore.setName(server.displayName);
+        }
+        AuthStore.setAvatarUrl(server.avatarUrl);
+      } else {
+        // 首次登录、服务端暂无资料行：把本机昵称 / 头像推上去，供其它设备同步
+        try {
+          await ProfileApi.save(id, AuthStore.displayName(), AuthStore.avatarUrl());
+        } catch (e) {
+        }
+      }
+    } catch (e) {
+    }
+  }
+
   private onPrimary(): void {
     if (this.busy) {
       return;
@@ -148,10 +199,7 @@ struct Login {
       this.busy = true;
       this.busyLabel = '登录中…';
       toast('调试直通：已跳过验证码');
-      AuthStore.signIn(DEV_BYPASS_EMAIL, DEV_BYPASS_NAME, '调试直通');
-      setTimeout(() => {
-        this.goMain();
-      }, 240);
+      this.finishLogin(DEV_BYPASS_EMAIL, DEV_BYPASS_NAME, '调试直通');
       return;
     }
     if (!isEmail(input)) {
@@ -215,13 +263,10 @@ struct Login {
     this.busyLabel = this.mode === MODE_REGISTER ? '注册中…' : '登录中…';
     if (this.mode === MODE_REGISTER) {
       const nm = this.name.trim();
-      AuthStore.signIn(this.pendingEmail, nm.length > 0 ? nm : undefined, '邮箱验证码（注册）');
+      this.finishLogin(this.pendingEmail, nm.length > 0 ? nm : undefined, '邮箱验证码（注册）');
     } else {
-      AuthStore.signIn(this.pendingEmail, undefined, '邮箱验证码');
+      this.finishLogin(this.pendingEmail, undefined, '邮箱验证码');
     }
-    setTimeout(() => {
-      this.goMain();
-    }, 240);
   }
 
   private primaryText(): string {

@@ -66,10 +66,20 @@ export class AuthStore {
     Prefs.putStr('auth-name', name.trim());
   }
 
+  /** 自定义头像的公开 URL（服务端 profiles 表的本地缓存，换设备后由 profiles 重新取） */
+  static avatarUrl(): string {
+    return Prefs.str('auth-avatar', '');
+  }
+
+  static setAvatarUrl(url: string): void {
+    Prefs.putStr('auth-avatar', url.trim());
+  }
+
   static signOut(): void {
     Prefs.del('auth-email');
     Prefs.del('auth-name');
     Prefs.del('auth-method');
     Prefs.del('auth-since');
+    Prefs.del('auth-avatar');
   }
 }

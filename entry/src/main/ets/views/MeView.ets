@@ -8,6 +8,10 @@ import { ThemePrefs, pal } from '../common/Theme';
 import { confirmDialog, go, toast } from '../common/Ui';
 import { AppCtx } from '../common/AppCtx';
 import { HomeGroup, HomeGroups } from '../data/HomeGroups';
+import { ProfileApi } from '../data/ProfileApi';
+import { AvatarEditor } from '../data/AvatarEditor';
+import { AvatarView } from './AvatarView';
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
 
 const SHEET_NONE: number = 0;
 const SHEET_SETTINGS: number = 1;
@@ -110,6 +114,9 @@ export struct MeView {
   @Prop @Watch('onTickChange') tick: number = 0;
   @State name: string = '';
   @State email: string = '';
+  @State avatarUrl: string = '';
+  @State avatarMenu: boolean = false;
+  @State busyAvatar: boolean = false;
   @State moreOpen: boolean = false;
   @State sheet: number = SHEET_NONE;
   @State showNameEdit: boolean = false;
@@ -138,6 +145,7 @@ export struct MeView {
   private reload(): void {
     this.name = AuthStore.displayName();
     this.email = AuthStore.email();
+    this.avatarUrl = AuthStore.avatarUrl();
     this.themeVal = ThemePrefs.theme();
     this.langVal = ThemePrefs.lang();
     this.startMode = StartPrefs.mode();
@@ -176,14 +184,21 @@ export struct MeView {
   head() {
     Row() {
       Stack() {
-        Text(AuthStore.initial())
-          .fontSize(23)
-          .fontColor(this.isDark ? this.ink() : '#FFFFFF')
+        AvatarView({
+          ownerId: this.email,
+          name: this.name,
+          url: this.avatarUrl,
+          avatarSize: 54,
+          textSize: 23
+        })
       }
-      .width(54)
-      .height(54)
-      .borderRadius(12)
-      .backgroundColor(this.isDark ? pal(true).card2 : '#2C2F34')
+      .onClick(() => {
+        if (this.email.trim().length === 0) {
+          toast('请先登录后再设置头像');
+          return;
+        }
+        this.avatarMenu = true;
+      })
 
       Column() {
         Text('Hello,')
@@ -209,13 +224,13 @@ export struct MeView {
       .alignItems(HorizontalAlign.Start)
       .margin({ left: 15 })
       .layoutWeight(1)
+      .onClick(() => {
+        this.openRename();
+      })
     }
     .width('100%')
     .alignItems(VerticalAlign.Center)
     .padding({ top: 6, bottom: 4 })
-    .onClick(() => {
-      this.openRename();
-    })
   }
 
   // ------------------------------------------------------------ 菜单行
@@ -380,6 +395,57 @@ export struct MeView {
     AuthStore.setName(v);
     this.name = AuthStore.displayName();
     this.showNameEdit = false;
+    // 昵称同步到服务端，别人打开我的主页看到的是新名字
+    const ownerId = this.email.trim().length > 0 ? this.email.trim() : 'anonymous';
+    ProfileApi.save(ownerId, AuthStore.displayName(), AuthStore.avatarUrl()).catch(() => {
+    });
+  }
+
+  private async pickAvatar(): Promise<void> {
+    if (this.busyAvatar) {
+      return;
+    }
+    this.avatarMenu = false;
+    try {
+      const opts = new photoAccessHelper.PhotoSelectOptions();
+      opts.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
+      opts.maxSelectNumber = 1;
+      const picker = new photoAccessHelper.PhotoViewPicker();
+      const result = await picker.select(opts);
+      const picked = result.photoUris;
+      if (picked.length === 0) {
+        return;
+      }
+      this.busyAvatar = true;
+      toast('正在上传头像…');
+      const ownerId = this.email.trim().length > 0 ? this.email.trim() : 'anonymous';
+      const b64 = await AvatarEditor.encode(picked[0]);
+      const url = await AvatarEditor.uploadAndSave(b64, ownerId, AuthStore.displayName());
+      this.avatarUrl = url;
+      toast('头像已更新');
+    } catch (e) {
+      const err = e as Error;
+      toast('上传失败：' + (err.message.length > 0 ? err.message : '未知错误'));
+    }
+    this.busyAvatar = false;
+  }
+
+  private async clearAvatar(): Promise<void> {
+    if (this.busyAvatar) {
+      return;
+    }
+    this.avatarMenu = false;
+    this.busyAvatar = true;
+    try {
+      const ownerId = this.email.trim().length > 0 ? this.email.trim() : 'anonymous';
+      await AvatarEditor.clear(ownerId, AuthStore.displayName());
+      this.avatarUrl = '';
+      toast('已恢复默认头像');
+    } catch (e) {
+      const err = e as Error;
+      toast('恢复失败：' + (err.message.length > 0 ? err.message : '未知错误'));
+    }
+    this.busyAvatar = false;
   }
 
   private async confirmLogout(): Promise<void> {
@@ -1114,7 +1180,92 @@ export struct MeView {
     })
   }
 
-  // ------------------------------------------------------------ 修改用户名弹窗
+  // ------------------------------------------------------------ 头像菜单
+
+  @Builder
+  avatarSheet() {
+    Column() {
+      Column() {
+        this.sheetHandle()
+        this.sheetTitle('设置头像')
+        this.sheetSub('从相册选一张图片，自动压缩后上传；换设备用同一邮箱登录会自动同步', 5, 16)
+
+        Row() {
+          Text('从相册选择')
+            .fontSize(15.5)
+            .fontColor(this.ink())
+            .layoutWeight(1)
+          Text('›')
+            .fontSize(17)
+            .fontColor(this.ink4())
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+        .padding({ top: 15, bottom: 15 })
+        .onClick(() => {
+          this.pickAvatar();
+        })
+
+        Divider()
+          .strokeWidth(1)
+          .color(pal(this.isDark).line)
+
+        Row() {
+          Text('恢复默认头像')
+            .fontSize(15.5)
+            .fontColor(this.accent())
+            .layoutWeight(1)
+          if (this.avatarUrl.length > 0) {
+            Text('当前使用自定义头像')
+              .fontSize(11)
+              .fontColor(this.ink3())
+          }
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+        .padding({ top: 15, bottom: 15 })
+        .onClick(() => {
+          this.clearAvatar();
+        })
+
+        Text('取消')
+          .fontSize(14.5)
+          .fontColor(this.ink2())
+          .textAlign(TextAlign.Center)
+          .width('100%')
+          .padding({ top: 14, bottom: 14 })
+          .backgroundColor(pal(this.isDark).card)
+          .borderRadius(14)
+          .margin({ top: 16 })
+          .onClick(() => {
+            this.avatarMenu = false;
+          })
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .padding({ left: 20, right: 20, top: 10, bottom: 28 })
+    }
+    .width('100%')
+    .backgroundColor(pal(this.isDark).bg)
+    .borderRadius({ topLeft: 26, topRight: 26 })
+    .clip(true)
+    .onClick(() => {
+    })
+  }
+
+  @Builder
+  avatarMenuOverlay() {
+    Column() {
+      this.avatarSheet()
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.End)
+    .backgroundColor('#66000000')
+    .onClick(() => {
+      this.avatarMenu = false;
+    })
+  }
 
   @Builder
   nameDialog() {
@@ -1258,6 +1409,10 @@ export struct MeView {
 
       if (this.sheet !== SHEET_NONE) {
         this.bottomSheet()
+      }
+
+      if (this.avatarMenu) {
+        this.avatarMenuOverlay()
       }
 
       if (this.showNameEdit) {

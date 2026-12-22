@@ -21,6 +21,7 @@
     "pages/ComposePost",
     "pages/PostDetail",
     "pages/Library",
-    "pages/PdfViewer"
+    "pages/PdfViewer",
+    "pages/UserProfile"
   ]
 }

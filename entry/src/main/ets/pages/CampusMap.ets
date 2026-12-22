@@ -1,7 +1,6 @@
 import { webview } from '@kit.ArkWeb';
 import { PageHeader } from '../views/PageHeader';
 import { pal } from '../common/Theme';
-import { back } from '../common/Ui';
 
 /** 实景地图（对应 Android CampusMapActivity）：加载 rawfile/map/campus.html 离线 3D 校园 */
 @Entry
@@ -10,11 +9,15 @@ struct CampusMap {
   @StorageProp('isDark') isDark: boolean = false;
   private controller: webview.WebviewController = new webview.WebviewController();
 
+  private mapSrc(): string {
+    return 'resource://rawfile/map/campus.html?dark=' + (this.isDark ? '1' : '0');
+  }
+
   build() {
     Column() {
-      PageHeader({ title: '实景地图', subtitle: '离线 3D 校园', compact: true })
+      PageHeader({ title: '实景地图', subtitle: '拖动旋转 · 双指缩放 · 轻点看构件', compact: true })
 
-      Web({ src: 'resource://rawfile/map/campus.html', controller: this.controller })
+      Web({ src: this.mapSrc(), controller: this.controller })
         .width('100%')
         .layoutWeight(1)
         .javaScriptAccess(true)

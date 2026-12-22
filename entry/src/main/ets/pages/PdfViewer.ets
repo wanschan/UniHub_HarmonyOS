@@ -1,5 +1,6 @@
 import { router } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
+import { http } from '@kit.NetworkKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { fileUri } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
@@ -69,9 +70,12 @@ struct PdfViewer {
   @State pageCount: number = 0;
   @State zoom: number = 1;
   @State loading: boolean = true;
+  @State loadingText: string = '正在加载 PDF…';
   @State failed: boolean = false;
   @State errMsg: string = '';
   @State ready: boolean = false;
+  @State fileReady: boolean = false;
+  private url: string = '';
   private controller: webview.WebviewController = new webview.WebviewController();
   private bridge: PdfViewerBridge = new PdfViewerBridge();
   private b64: util.Base64Helper = new util.Base64Helper();
@@ -95,11 +99,14 @@ struct PdfViewer {
         if (typeof path === 'string' && (path as string).length > 0) {
           this.filePath = path as string;
         }
+        const url = p['url'];
+        if (typeof url === 'string' && (url as string).length > 0) {
+          this.url = url as string;
+        }
       }
     } catch (err) {
       this.filePath = '';
     }
-    this.openFile();
     this.bridge.onSize = (): number => this.fileSize;
     this.bridge.onChunk = (offset: number, length: number): string => this.readChunk(offset, length);
     this.bridge.onTotal = (count: number): void => {
@@ -119,6 +126,110 @@ struct PdfViewer {
       this.failed = true;
       this.errMsg = msg;
     };
+    this.prepare();
+  }
+
+  private localReady(path: string): boolean {
+    if (path.length === 0) {
+      return false;
+    }
+    try {
+      return fs.statSync(path).size > 0;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  /** 从服务端公开 URL 下载 PDF 到本机沙箱：先写 .part 再改名，避免半截文件被当成已缓存 */
+  private async downloadTo(url: string, dest: string): Promise<void> {
+    const tmp = dest + '.part';
+    try {
+      fs.unlinkSync(tmp);
+    } catch (err) {
+    }
+    const req = http.createHttp();
+    try {
+      const opts: http.HttpRequestOptions = {
+        method: http.RequestMethod.GET,
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        connectTimeout: 15000,
+        readTimeout: 300000
+      };
+      const res = await req.request(url, opts);
+      if (res.responseCode < 200 || res.responseCode >= 300) {
+        throw new Error('下载失败（HTTP ' + res.responseCode + '）');
+      }
+      const data = res.result as ArrayBuffer;
+      if (data === undefined || data === null || data.byteLength <= 0) {
+        throw new Error('下载的文件为空');
+      }
+      const f = fs.openSync(tmp, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(f.fd, data);
+      } finally {
+        fs.closeSync(f);
+      }
+    } catch (e) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch (err) {
+      }
+      throw e as Error;
+    } finally {
+      req.destroy();
+    }
+    try {
+      fs.renameSync(tmp, dest);
+    } catch (e) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch (err) {
+      }
+      throw new Error('无法保存 PDF 文件');
+    }
+  }
+
+  /** 打开前准备：优先用本地文件；只有 url 时先下载到沙箱，再交给 pdf.js 解析 */
+  private async prepare(): Promise<void> {
+    this.loading = true;
+    this.failed = false;
+    this.ready = false;
+    this.fileReady = false;
+    this.errMsg = '';
+    this.loadingText = '正在加载 PDF…';
+    try {
+      let local = this.filePath;
+      if (local.length === 0) {
+        const root = AppCtx.filesDir();
+        if (root.length === 0) {
+          throw new Error('本机存储不可用');
+        }
+        try {
+          fs.mkdirSync(root + '/library', true);
+        } catch (err) {
+        }
+        local = root + '/library/pdf-' + Date.now() + '.pdf';
+        this.filePath = local;
+      }
+      if (!this.localReady(local)) {
+        if (this.url.length === 0) {
+          throw new Error('文件无法读取');
+        }
+        this.loadingText = '正在下载 PDF…';
+        await this.downloadTo(this.url, local);
+      }
+      this.openFile();
+      if (this.fd < 0 || this.fileSize <= 0) {
+        throw new Error('文件无法读取');
+      }
+      this.fileReady = true;
+    } catch (e) {
+      const err = e as Error;
+      this.failed = true;
+      this.loading = false;
+      this.fileReady = false;
+      this.errMsg = err.message.length > 0 ? err.message : '文件无法读取';
+    }
   }
 
   aboutToDisappear(): void {
@@ -256,12 +367,15 @@ struct PdfViewer {
     this.errMsg = '';
     this.pageIndex = 0;
     this.pageCount = 0;
-    this.openFile();
-    try {
-      this.controller.refresh();
-    } catch (err) {
-      toast('刷新失败');
-    }
+    this.prepare().then(() => {
+      if (this.fileReady) {
+        try {
+          this.controller.refresh();
+        } catch (err) {
+          toast('刷新失败');
+        }
+      }
+    });
   }
 
   /** 兜底：用系统其他应用打开 */
@@ -404,7 +518,7 @@ struct PdfViewer {
       })
 
       Stack() {
-        if (!this.failed && this.filePath.length > 0) {
+        if (!this.failed && this.fileReady) {
           Web({ src: VIEWER_URL, controller: this.controller })
             .width('100%')
             .height('100%')
@@ -425,7 +539,7 @@ struct PdfViewer {
               .width(36)
               .height(36)
               .color(this.ink3())
-            Text('正在打开 PDF…')
+            Text(this.loadingText)
               .fontSize(12.5)
               .fontColor(this.ink3())
               .margin({ top: 10 })

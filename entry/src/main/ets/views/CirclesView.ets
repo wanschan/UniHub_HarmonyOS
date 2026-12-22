@@ -1,6 +1,8 @@
 import { AuthStore } from '../auth/AuthStore';
 import { CirclesApi, RemotePost } from '../data/CirclesApi';
 import { LibraryStore } from '../data/LibraryStore';
+import { PlaceStore } from '../data/PlaceStore';
+import { AvatarView } from './AvatarView';
 import { pal, TINT_BG, TINT_FG } from '../common/Theme';
 import { confirmDialog, go, goWith, toast } from '../common/Ui';
 
@@ -36,20 +38,11 @@ function circleOf(name: string): CircleDef {
   return CIRCLES[0];
 }
 
-function avatarIdx(ownerId: string): number {
-  let h = 0;
-  for (let i = 0; i < ownerId.length; i++) {
-    h = (h * 31 + ownerId.charCodeAt(i)) % 1000003;
-  }
-  h = h < 0 ? -h : h;
-  return h % 6;
-}
-
 function friendlyTime(iso: string): string {
   if (iso.length === 0) {
     return '';
   }
-  const t = new Date(iso).getTime();
+  const t = new Date(iso.substring(0, 19).replace(' ', 'T') + 'Z').getTime();
   if (Number.isNaN(t)) {
     return '';
   }
@@ -67,14 +60,15 @@ function friendlyTime(iso: string): string {
   return (d.getMonth() + 1) + '月' + d.getDate() + '日';
 }
 
-/** 圈子页（对应 Android CirclesPage）：Circles 页头 + 四圈子卡片 + 发布入口 + 最新/最热 + 动态流 */
+/** 圈子页（对应 Android CirclesPage）：Circles 页头 + 四圈子卡片 + 发布入口 + 动态流 */
 @Component
 export struct CirclesView {
   @StorageProp('isDark') isDark: boolean = false;
   @Prop @Watch('onTickChange') tick: number = 0;
   @State posts: RemotePost[] = [];
   @State active: string = '';
-  @State hotSort: boolean = false;
+  /** 地点筛选（点动态里的地点标签触发）；空串表示不筛 */
+  @State placeFilter: string = '';
   @State loading: boolean = false;
   @State err: string = '';
   private myId: string = '';
@@ -116,7 +110,7 @@ export struct CirclesView {
     this.loading = true;
     this.err = '';
     try {
-      const list = await CirclesApi.listPosts(this.active, this.hotSort ? 'hot' : 'latest', this.myId);
+      const list = await CirclesApi.listPosts(this.active, 'latest', this.myId);
       this.posts = list;
     } catch (e) {
       const er = e as Error;
@@ -127,12 +121,26 @@ export struct CirclesView {
 
   private applyCircle(name: string): void {
     this.active = name;
+    this.placeFilter = '';
     this.reload();
   }
 
-  private setSort(hot: boolean): void {
-    this.hotSort = hot;
-    this.reload();
+  private applyPlace(place: string): void {
+    this.placeFilter = this.placeFilter === place ? '' : place;
+    toast(this.placeFilter.length === 0 ? '已取消地点筛选' : '只看「' + place + '」');
+  }
+
+  private shownPosts(): RemotePost[] {
+    if (this.placeFilter.length === 0) {
+      return this.posts;
+    }
+    const out: RemotePost[] = [];
+    for (let i = 0; i < this.posts.length; i++) {
+      if (this.placeText(this.posts[i]) === this.placeFilter) {
+        out.push(this.posts[i]);
+      }
+    }
+    return out;
   }
 
   private async like(post: RemotePost): Promise<void> {
@@ -168,8 +176,12 @@ export struct CirclesView {
     goWith('pages/PostDetail', { 'postJson': CirclesApi.encodePost(post) });
   }
 
-  private bodyOf(post: RemotePost): string {
-    return LibraryStore.splitLink(post.content).body;
+  private openAuthor(post: RemotePost): void {
+    goWith('pages/UserProfile', {
+      'ownerId': post.ownerId,
+      'authorName': post.authorName,
+      'avatarUrl': post.authorAvatar
+    });
   }
 
   private linkedId(post: RemotePost): string {
@@ -178,6 +190,14 @@ export struct CirclesView {
 
   private linkedTitle(post: RemotePost): string {
     return LibraryStore.splitLink(post.content).itemTitle;
+  }
+
+  private placeText(post: RemotePost): string {
+    return PlaceStore.splitPlace(LibraryStore.splitLink(post.content).body).place;
+  }
+
+  private shownBody(post: RemotePost): string {
+    return PlaceStore.splitPlace(LibraryStore.splitLink(post.content).body).body;
   }
 
   /** 点动态里的资料卡片：带 openId 跳到资料库页，自动打开对应资料详情 */
@@ -189,14 +209,11 @@ export struct CirclesView {
   }
 
   private feedTitle(): string {
-    if (this.active.length > 0 && this.hotSort) {
-      return '「' + this.active + '」热门动态';
+    if (this.placeFilter.length > 0) {
+      return '「' + this.placeFilter + '」的动态';
     }
     if (this.active.length > 0) {
       return '「' + this.active + '」最新动态';
-    }
-    if (this.hotSort) {
-      return '热门动态';
     }
     return '最新动态';
   }
@@ -283,15 +300,13 @@ export struct CirclesView {
   @Builder
   composer() {
     Row() {
-      Stack() {
-        Text(AuthStore.initial())
-          .fontSize(13)
-          .fontColor('#26374F')
-      }
-      .width(32)
-      .height(32)
-      .borderRadius(16)
-      .backgroundColor('#DFE7F5')
+      AvatarView({
+        ownerId: AuthStore.email(),
+        name: AuthStore.displayName(),
+        url: AuthStore.avatarUrl(),
+        avatarSize: 32,
+        textSize: 13
+      })
 
       Text('  分享你在校园里的新鲜事…')
         .fontSize(14)
@@ -319,54 +334,43 @@ export struct CirclesView {
     })
   }
 
-  // ------------------------------------------------------------ 排序
-
-  @Builder
-  sortPill(label: string, on: boolean) {
-    Text(label)
-      .fontSize(13)
-      .fontWeight(on ? FontWeight.Bold : FontWeight.Normal)
-      .fontColor(on ? pal(this.isDark).onInk : this.ink2())
-      .textAlign(TextAlign.Center)
-      .width('100%')
-      .padding({ top: 9, bottom: 9 })
-      .borderRadius(9)
-      .backgroundColor(on ? this.ink() : '#00000000')
-  }
-
   // ------------------------------------------------------------ 动态卡片
 
   @Builder
   postCard(post: RemotePost) {
     Column() {
-      // 作者行
+      // 作者行：点头像 / 昵称进入发帖人主页
       Row() {
-        Stack() {
-          Text(post.authorName.length > 0 ? post.authorName.substring(0, 1).toUpperCase() : '?')
-            .fontSize(13)
-            .fontColor(TINT_FG[avatarIdx(post.ownerId)])
+        Row() {
+          AvatarView({
+            ownerId: post.ownerId,
+            name: post.authorName,
+            url: post.authorAvatar,
+            avatarSize: 34,
+            textSize: 13
+          })
+          Column() {
+            Text(post.authorName.length > 0 ? post.authorName : '同学')
+              .fontSize(14.5)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.ink())
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(friendlyTime(post.createdAt))
+              .fontFamily('monospace')
+              .fontSize(10.5)
+              .fontColor(this.ink3())
+              .margin({ top: 3 })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .margin({ left: 10 })
+          .layoutWeight(1)
         }
-        .width(34)
-        .height(34)
-        .borderRadius(17)
-        .backgroundColor(TINT_BG[avatarIdx(post.ownerId)])
-
-        Column() {
-          Text(post.authorName.length > 0 ? post.authorName : '同学')
-            .fontSize(14.5)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(this.ink())
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(friendlyTime(post.createdAt))
-            .fontFamily('monospace')
-            .fontSize(10.5)
-            .fontColor(this.ink3())
-            .margin({ top: 3 })
-        }
-        .alignItems(HorizontalAlign.Start)
-        .margin({ left: 10 })
+        .alignItems(VerticalAlign.Center)
         .layoutWeight(1)
+        .onClick(() => {
+          this.openAuthor(post);
+        })
 
         Text(post.ownerId === this.myId && this.myId.length > 0 ? '删除' : '举报')
           .fontSize(11.5)
@@ -385,11 +389,34 @@ export struct CirclesView {
       .margin({ bottom: 10 })
 
       // 正文
-      Text(this.bodyOf(post))
+      Text(this.shownBody(post))
         .fontSize(14.5)
         .fontColor(this.ink2())
         .lineHeight(22.5)
         .width('100%')
+
+      // 地点标签（仿话题）：点一下按地点筛选动态
+      if (this.placeText(post).length > 0) {
+        Row() {
+          Image($r('app.media.ic_tool_map'))
+            .width(13)
+            .height(13)
+          Text(this.placeText(post))
+            .fontFamily('monospace')
+            .fontSize(11.5)
+            .fontColor(TINT_FG[3])
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .margin({ left: 5 })
+        }
+        .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+        .backgroundColor(TINT_BG[3])
+        .borderRadius(999)
+        .margin({ top: 9 })
+        .onClick(() => {
+          this.applyPlace(this.placeText(post));
+        })
+      }
 
       // 关联的资料库资料
       if (this.linkedId(post).length > 0) {
@@ -537,49 +564,30 @@ export struct CirclesView {
           .width('100%')
           .margin({ top: 22 })
 
-          // 动态标题 + 查看全部
+          // 动态标题 + 查看全部 / 清除筛选
           Row() {
             Text(this.feedTitle())
               .fontSize(16.5)
               .fontColor(this.ink())
               .layoutWeight(1)
 
-            if (this.active.length > 0) {
-              Text('查看全部')
+            if (this.placeFilter.length > 0 || this.active.length > 0) {
+              Text(this.placeFilter.length > 0 ? '清除筛选' : '查看全部')
                 .fontSize(14.5)
                 .fontColor(this.accent())
                 .decoration({ type: TextDecorationType.Underline, color: this.accent() })
                 .onClick(() => {
-                  this.applyCircle('');
+                  if (this.placeFilter.length > 0) {
+                    this.placeFilter = '';
+                  } else {
+                    this.applyCircle('');
+                  }
                 })
             }
           }
           .width('100%')
           .alignItems(VerticalAlign.Center)
           .padding({ top: 24, bottom: 12 })
-
-          // 最新 / 最热
-          Row() {
-            Column() {
-              this.sortPill('最新', !this.hotSort)
-            }
-            .layoutWeight(1)
-            .onClick(() => {
-              this.setSort(false);
-            })
-
-            Column() {
-              this.sortPill('最热', this.hotSort)
-            }
-            .layoutWeight(1)
-            .onClick(() => {
-              this.setSort(true);
-            })
-          }
-          .width('100%')
-          .padding({ bottom: 12 })
-          .backgroundColor(pal(this.isDark).segTrack)
-          .borderRadius(11)
 
           // 动态列表
           if (this.loading && this.posts.length === 0) {
@@ -610,8 +618,8 @@ export struct CirclesView {
             }
             .width('100%')
             .padding({ top: 30, bottom: 30 })
-          } else if (this.posts.length === 0) {
-            Text('还没有动态，来发第一条吧')
+          } else if (this.shownPosts().length === 0) {
+            Text(this.placeFilter.length > 0 ? '「' + this.placeFilter + '」还没有动态' : '还没有动态，来发第一条吧')
               .fontSize(14)
               .fontColor(this.ink3())
               .textAlign(TextAlign.Center)
@@ -619,9 +627,10 @@ export struct CirclesView {
               .padding({ top: 40, bottom: 40 })
           } else {
             Column() {
-              ForEach(this.posts, (post: RemotePost) => {
+              ForEach(this.shownPosts(), (post: RemotePost) => {
                 this.postCard(post)
-              }, (post: RemotePost) => '' + post.id + '-' + post.likeCount + '-' + (post.likedByMe ? '1' : '0'))
+              }, (post: RemotePost) => '' + post.id + '-' + post.likeCount + '-' + (post.likedByMe ? '1' : '0') +
+                '-' + post.authorAvatar + '-' + post.authorName)
             }
             .width('100%')
           }

@@ -3,6 +3,7 @@ import { util } from '@kit.ArkTS';
 import { Config } from '../common/Config';
 import { httpText } from '../common/Http';
 import { jArr, jBool, jInt, jObj, jStr, parseJson } from '../common/JsonUtil';
+import { ProfileApi, UserProfile } from './ProfileApi';
 
 /** 圈子动态（对应 Android CirclesApi.RemotePost） */
 export class RemotePost {
@@ -16,10 +17,11 @@ export class RemotePost {
   commentCount: number;
   createdAt: string;
   likedByMe: boolean;
+  authorAvatar: string;
 
   constructor(id: number, circle: string, authorName: string, ownerId: string, content: string,
     images: string[], likeCount: number, commentCount: number, createdAt: string,
-    likedByMe: boolean = false) {
+    likedByMe: boolean = false, authorAvatar: string = '') {
     this.id = id;
     this.circle = circle;
     this.authorName = authorName;
@@ -30,6 +32,7 @@ export class RemotePost {
     this.commentCount = commentCount;
     this.createdAt = createdAt;
     this.likedByMe = likedByMe;
+    this.authorAvatar = authorAvatar;
   }
 }
 
@@ -56,7 +59,7 @@ function methodOf(m: string): http.RequestMethod {
     return http.RequestMethod.DELETE;
   }
   if (m === 'PATCH') {
-    return http.RequestMethod.PUT;
+    return http.RequestMethod.PATCH;
   }
   return http.RequestMethod.GET;
 }
@@ -169,7 +172,8 @@ export class CirclesApi {
       'likeCount': p.likeCount,
       'commentCount': p.commentCount,
       'createdAt': p.createdAt,
-      'likedByMe': p.likedByMe
+      'likedByMe': p.likedByMe,
+      'authorAvatar': p.authorAvatar
     };
     return JSON.stringify(dto);
   }
@@ -203,8 +207,42 @@ export class CirclesApi {
       jInt(o['likeCount'], 0),
       jInt(o['commentCount'], 0),
       jStr(o['createdAt']),
-      jBool(o['likedByMe'], false)
+      jBool(o['likedByMe'], false),
+      jStr(o['authorAvatar'])
     );
+  }
+
+  /** 用 profiles 表补齐头像与最新昵称；表未建或查询失败时原样返回，保证圈子流不中断 */
+  private static async enrich(posts: RemotePost[]): Promise<RemotePost[]> {
+    if (posts.length === 0) {
+      return posts;
+    }
+    const ids: string[] = [];
+    for (let i = 0; i < posts.length; i++) {
+      const id = posts[i].ownerId.trim();
+      if (id.length > 0 && ids.indexOf(id) < 0) {
+        ids.push(id);
+      }
+    }
+    if (ids.length === 0) {
+      return posts;
+    }
+    let profiles: Map<string, UserProfile>;
+    try {
+      profiles = await ProfileApi.getMap(ids);
+    } catch (e) {
+      return posts;
+    }
+    for (let i = 0; i < posts.length; i++) {
+      const pf = profiles.get(posts[i].ownerId);
+      if (pf !== undefined) {
+        if (pf.displayName.trim().length > 0) {
+          posts[i].authorName = pf.displayName;
+        }
+        posts[i].authorAvatar = pf.avatarUrl;
+      }
+    }
+    return posts;
   }
 
   /** 拉动态列表。circle 为空表示全部；sort = latest | hot；ownerId 用于返回「我是否点过赞」 */
@@ -248,7 +286,20 @@ export class CirclesApi {
         posts[i].likedByMe = likedSet.indexOf(posts[i].id) >= 0;
       }
     }
-    return posts;
+    return CirclesApi.enrich(posts);
+  }
+
+  /** 某个用户发表的全部动态（发帖人主页用），按时间倒序 */
+  static async listPostsByOwner(ownerId: string, limit: number = 100): Promise<RemotePost[]> {
+    const id = ownerId.trim();
+    if (id.length === 0) {
+      return [];
+    }
+    let qs = 'select=*&owner_id=eq.' + encodeURIComponent(id);
+    qs += '&order=created_at.desc&limit=' + limit;
+    const rows = jArr(parseJson(await CirclesApi.request('GET', '/circles_posts?' + qs)));
+    const posts = CirclesApi.parsePosts(rows === null ? [] : rows);
+    return CirclesApi.enrich(posts);
   }
 
   /** 发布动态，返回新建的 post id */
@@ -287,8 +338,9 @@ export class CirclesApi {
     const cntRaw = await CirclesApi.request('GET', '/circles_likes?post_id=eq.' + postId + '&select=id');
     const cntArr = jArr(parseJson(cntRaw));
     const likeCount = cntArr === null ? 0 : cntArr.length;
+    // 更新已有动态的 like_count 必须用 PATCH（POST 是 INSERT，会插入一条缺 owner_id 的新行报 400）
     const patch: Record<string, Object> = { 'like_count': likeCount };
-    await CirclesApi.post('/circles_posts?id=eq.' + postId, patch, 'return=minimal');
+    await CirclesApi.request('PATCH', '/circles_posts?id=eq.' + postId, JSON.stringify(patch), 'return=minimal');
     return likeCount;
   }
 

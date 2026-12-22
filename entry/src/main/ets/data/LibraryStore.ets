@@ -1,6 +1,8 @@
 import { fileIo as fs } from '@kit.CoreFileKit';
+import { http } from '@kit.NetworkKit';
 import { AppCtx } from '../common/AppCtx';
 import { Prefs } from '../common/Prefs';
+import { LibraryRemote, LibraryRow } from './LibraryRemote';
 
 /** 学科门类（教育部 12 个门类） */
 export const LIBRARY_CATEGORIES: string[] = [
@@ -21,10 +23,12 @@ export class LibraryItem {
   ownerId: string;
   createdAt: number;
   sample: boolean;
+  /** 服务端公开文件 URL；为空表示仅本机存在（旧版本机上传） */
+  fileUrl: string;
 
   constructor(id: string, category: string, title: string, desc: string, fileName: string,
     filePath: string, size: number, uploader: string, ownerId: string, createdAt: number,
-    sample: boolean = false) {
+    sample: boolean = false, fileUrl: string = '') {
     this.id = id;
     this.category = category;
     this.title = title;
@@ -36,6 +40,7 @@ export class LibraryItem {
     this.ownerId = ownerId;
     this.createdAt = createdAt;
     this.sample = sample;
+    this.fileUrl = fileUrl;
   }
 }
 
@@ -63,6 +68,7 @@ interface LibJson {
   uploader: string;
   ownerId: string;
   createdAt: number;
+  fileUrl: string;
 }
 
 const MB: number = 1024 * 1024;
@@ -186,7 +192,8 @@ export class LibraryStore {
           typeof o.uploader === 'string' ? o.uploader : '同学',
           typeof o.ownerId === 'string' ? o.ownerId : '',
           typeof o.createdAt === 'number' ? o.createdAt : 0,
-          false
+          false,
+          typeof o.fileUrl === 'string' ? o.fileUrl : ''
         ));
       }
       return out;
@@ -209,18 +216,23 @@ export class LibraryStore {
         size: it.size,
         uploader: it.uploader,
         ownerId: it.ownerId,
-        createdAt: it.createdAt
+        createdAt: it.createdAt,
+        fileUrl: it.fileUrl
       });
     }
     Prefs.putStr(LibraryStore.K_ITEMS, JSON.stringify(arr));
   }
 
   /**
-   * 上传资料：把选中的文件复制到应用沙箱 filesDir/library，写入元数据。
-   * 失败时抛 Error（由页面 toast）。
+   * 上传资料（对应 Android LibraryStore.addUpload）：
+   * 文件复制到本机沙箱 filesDir/library → 上传 Supabase Storage → 写入 library_items 表。
+   * 上传失败抛 Error（由页面 toast），并清掉本次本地副本，不留「只在本机」的假上传。
    */
-  static addUpload(category: string, title: string, desc: string, sourceUri: string,
-    fileName: string, uploader: string, ownerId: string): LibraryItem {
+  static async addUpload(category: string, title: string, desc: string, sourceUri: string,
+    fileName: string, uploader: string, ownerId: string): Promise<LibraryItem> {
+    if (ownerId.trim().length === 0) {
+      throw new Error('请先登录后再上传资料');
+    }
     const root = AppCtx.filesDir();
     if (root.length === 0) {
       throw new Error('本机存储不可用');
@@ -255,16 +267,188 @@ export class LibraryStore {
     }
 
     const safeName = fileName.trim().length > 0 ? fileName.trim() : '未命名文件';
-    const item = new LibraryItem(id, category, title.trim(), desc.trim(), safeName, dest, size,
-      uploader, ownerId, Date.now(), false);
+    const cleanTitle = title.trim();
+    const cleanDesc = desc.trim();
+    let row: LibraryRow;
+    try {
+      row = await LibraryRemote.upload(id, category, cleanTitle, cleanDesc, dest, safeName,
+        LibraryStore.mimeOf(safeName), uploader, ownerId);
+    } catch (e) {
+      try {
+        fs.unlinkSync(dest);
+      } catch (err) {
+      }
+      const er = e as Error;
+      throw new Error('上传到服务端失败：' + (er.message.length > 0 ? er.message : '网络错误'));
+    }
+
+    const item = new LibraryItem(id, category, cleanTitle, cleanDesc, safeName, dest, size,
+      uploader, ownerId, row.createdAt > 0 ? row.createdAt : Date.now(), false, row.fileUrl);
     const saved = LibraryStore.saved();
     saved.unshift(item);
     LibraryStore.saveSaved(saved);
     return item;
   }
 
-  /** 删除本人上传的资料（同时删掉沙箱文件） */
-  static remove(id: string, ownerId: string): boolean {
+  /**
+   * 从服务端刷新资料列表并写回本地缓存。
+   * 旧版本机上传（fileUrl 为空）不丢：服务端没有的继续留在缓存里。
+   */
+  static async refresh(): Promise<LibraryItem[]> {
+    const rows = await LibraryRemote.list();
+    const existing = LibraryStore.saved();
+    const merged: LibraryItem[] = [];
+    const remoteIds: string[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      let localPath = '';
+      for (let j = 0; j < existing.length; j++) {
+        if (existing[j].id === row.id && existing[j].filePath.length > 0) {
+          try {
+            if (fs.statSync(existing[j].filePath).size > 0) {
+              localPath = existing[j].filePath;
+            }
+          } catch (err) {
+          }
+          break;
+        }
+      }
+      merged.push(new LibraryItem(
+        row.id,
+        row.category.length > 0 ? row.category : LibraryStore.CATEGORIES[0],
+        row.title,
+        row.description,
+        row.fileName,
+        localPath,
+        row.size,
+        row.uploader.length > 0 ? row.uploader : '同学',
+        row.ownerId,
+        row.createdAt,
+        false,
+        row.fileUrl
+      ));
+      remoteIds.push(row.id);
+    }
+    const legacy: LibraryItem[] = [];
+    for (let i = 0; i < existing.length; i++) {
+      if (existing[i].fileUrl.length === 0 && remoteIds.indexOf(existing[i].id) < 0) {
+        legacy.push(existing[i]);
+      }
+    }
+    LibraryStore.saveSaved(merged.concat(legacy));
+    return LibraryStore.list();
+  }
+
+  /** 这份资料在本机的文件位置；别的设备上传的资料在下载前不存在 */
+  static localFile(item: LibraryItem): string {
+    if (item.filePath.length > 0) {
+      return item.filePath;
+    }
+    const root = AppCtx.filesDir();
+    const dir = root + '/library';
+    let ext = '';
+    const dot = item.fileName.lastIndexOf('.');
+    if (dot >= 0 && dot < item.fileName.length - 1) {
+      ext = item.fileName.substring(dot + 1).replace(new RegExp('[^A-Za-z0-9]', 'g'), '');
+      if (ext.length > 8) {
+        ext = ext.substring(0, 8);
+      }
+    }
+    return dir + '/' + item.id + (ext.length > 0 ? '.' + ext : '');
+  }
+
+  /** 本机是否已有可读文件 */
+  static hasLocal(item: LibraryItem): boolean {
+    const path = LibraryStore.localFile(item);
+    try {
+      return fs.statSync(path).size > 0;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  /**
+   * 把服务端资料下载到本机沙箱（对应 Android LibraryStore.download）。
+   * 已有本地文件直接返回；下载先写 .part 再改名，避免半截文件被当成已缓存。
+   */
+  static async download(item: LibraryItem): Promise<string> {
+    const dest = LibraryStore.localFile(item);
+    try {
+      if (fs.statSync(dest).size > 0) {
+        return dest;
+      }
+    } catch (err) {
+    }
+    if (item.fileUrl.length === 0) {
+      throw new Error('这份资料没有可下载的文件');
+    }
+    const root = AppCtx.filesDir();
+    if (root.length === 0) {
+      throw new Error('本机存储不可用');
+    }
+    try {
+      fs.mkdirSync(root + '/library', true);
+    } catch (err) {
+    }
+    const tmp = dest + '.part';
+    try {
+      fs.unlinkSync(tmp);
+    } catch (err) {
+    }
+    const req = http.createHttp();
+    try {
+      const opts: http.HttpRequestOptions = {
+        method: http.RequestMethod.GET,
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        connectTimeout: 15000,
+        readTimeout: 300000
+      };
+      const res = await req.request(item.fileUrl, opts);
+      if (res.responseCode < 200 || res.responseCode >= 300) {
+        throw new Error('下载失败（HTTP ' + res.responseCode + '）');
+      }
+      const data = res.result as ArrayBuffer;
+      if (data === undefined || data === null || data.byteLength <= 0) {
+        throw new Error('下载的文件为空');
+      }
+      const f = fs.openSync(tmp, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(f.fd, data);
+      } finally {
+        fs.closeSync(f);
+      }
+    } catch (e) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch (err) {
+      }
+      throw e as Error;
+    } finally {
+      req.destroy();
+    }
+    try {
+      fs.renameSync(tmp, dest);
+    } catch (e) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch (err) {
+      }
+      throw new Error('无法保存下载的文件');
+    }
+    // 回写本机路径，之后直接命中缓存
+    const saved = LibraryStore.saved();
+    for (let i = 0; i < saved.length; i++) {
+      if (saved[i].id === item.id) {
+        saved[i].filePath = dest;
+        LibraryStore.saveSaved(saved);
+        break;
+      }
+    }
+    return dest;
+  }
+
+  /** 删除本人上传的资料（对应 Android LibraryStore.remove）：先删服务端，再删本机缓存与文件 */
+  static async remove(id: string, ownerId: string): Promise<boolean> {
     const saved = LibraryStore.saved();
     let idx = -1;
     for (let i = 0; i < saved.length; i++) {
@@ -276,15 +460,26 @@ export class LibraryStore {
     if (idx < 0) {
       return false;
     }
-    if (saved[idx].ownerId !== ownerId) {
+    const target = saved[idx];
+    if (ownerId.trim().length === 0 || target.ownerId !== ownerId) {
       return false;
     }
-    const path = saved[idx].filePath;
+    if (target.fileUrl.length > 0) {
+      await LibraryRemote.delete(target.id, ownerId, target.fileUrl);
+    }
     saved.splice(idx, 1);
     LibraryStore.saveSaved(saved);
+    const path = target.filePath;
     if (path.length > 0) {
       try {
         fs.unlinkSync(path);
+      } catch (err) {
+      }
+    }
+    const cached = LibraryStore.localFile(target);
+    if (cached !== path) {
+      try {
+        fs.unlinkSync(cached);
       } catch (err) {
       }
     }
