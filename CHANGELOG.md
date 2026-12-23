@@ -19,7 +19,14 @@
 - **图书馆 3D 地图**：替换 `rawfile/map/campus.html` 为 Android 26w52b 同款离线单文件版（Three.js + GLTFLoader，图书馆 GLB 模型 base64 内联，4.07 MB），`pages/CampusMap.ets` 副标题改为「拖动旋转 · 双指缩放 · 轻点看构件」，并按主题传入 `?dark=` 参数。
 - **登录资料同步**：`Login.ets` 新增 `finishLogin()` 与 `syncProfileOnLogin()`；登录后从 `profiles` 拉取昵称与头像写回本地（`AuthStore.setAvatarUrl()` / `auth-avatar`），服务端无资料行时把本机资料推送上去；等待最多 2.5 秒后进入主界面。
 - **发帖人资料聚合**：`CirclesApi` 新增 `enrich()`，拉取动态后用 `ProfileApi.getMap()` 补齐作者昵称与头像；`RemotePost` 新增 `authorAvatar`，本地缓存序列化同步兼容。
-- **文档**：重写 `README.md`；新增 `CHANGELOG.md` 与 `docs/SUPABASE.md`（后端建表与 Storage 初始化 SQL）。
+- **文档**：重写 `README.md`；新增 `CHANGELOG.md` 与 `docs/SUPABASE.md`（后端建表与 Storage 初始化 SQL）；后续补充 `docs/CLOUD_FUNCTIONS.md` 与 `docs/screenshots/` 实机截图（见下方「文档补充」）。
+
+### 文档补充（2026-12-23）
+
+- **截图**：新增 `docs/screenshots/` 16 张模拟器实机截图（3184 × 2232，HarmonyOS 7.0.0 / API 26）：首页、首页总览、课表、圈子、动态详情、发帖人主页、我、设置头像、资料库、资料详情、内置 PDF 阅读器、实景地图降级提示、AI 助手、AI 对话、智能门锁、插件库。
+- **README**：重写为完整项目文档，新增效果预览（截图表格）、运行环境（SDK / 权限 / 外部服务）、安装说明（配置、建表、构建、安装、首次运行）、详细项目结构与分层说明、路由入参表、云数据库设计速览、云函数设计速览、已知限制。
+- **云数据库设计**：`docs/SUPABASE.md` 扩充为完整设计文档：总体架构图、ER 图、五张表字段字典与索引、RLS / 授权策略、三个 Storage bucket、客户端数据流（动态 / 点赞 PATCH / 资料上传下载删除 / 头像与登录同步）、查询参数速查、正文标记协议、上线步骤与三份幂等 SQL、curl 验证命令。
+- **云函数设计**：新增 `docs/CLOUD_FUNCTIONS.md`：现状直连形态与取舍、外部调用点清单、Android 版遗留 CloudBase HTTP 云函数 `circles-api` 的运行时 / 环境变量 / 路由表 / 迁移原因，以及可选 Supabase Edge Functions 设计稿（`mail-code`、`ai-proxy`、`library-cleanup`、`circles-api`：接口、表设计、示例代码、部署命令、客户端接入顺序）。
 
 ### 改进
 
